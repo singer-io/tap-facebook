@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.27.1
+  * Insights: when Meta returns HTTP 500 / code 1 ("Please reduce the amount of data you're asking for") while paging a finished async report, retry the same page cursor with a smaller `limit` (10, 5, 2, 1) instead of failing the sync.
+
+
 ## 1.27.0
   * `ad_creatives`: when the Graph API rejects `object_story_spec` for a creative (error 100/2446211), re-read only those creatives without that field instead of failing the sync.
   * `ad_creatives`: retry only the failed batch (not the whole stream) on `FacebookRequestError`/`AttributeError`, and retry fetching later pages of the creatives cursor separately so pending objects are kept.

@@ -1,5 +1,7 @@
+import copy
 import unittest
 from unittest.mock import Mock
+from facebook_business.api import Cursor
 from facebook_business.exceptions import FacebookRequestError
 from tap_facebook import AdsInsights, REDUCE_DATA_PAGE_SIZES
 
@@ -60,3 +62,71 @@ class TestReduceDataRetry(unittest.TestCase):
         with self.assertRaises(FacebookRequestError):
             list(_stream().iter_job_results(job))
         self.assertNotIn('limit', Boom.params)
+
+
+class _Resp:
+    def __init__(self, body):
+        self._body = body
+
+    def json(self):
+        return self._body
+
+    def headers(self):
+        return {}
+
+
+class _Parser:
+    def parse_multiple(self, response):
+        return [dict(row) for row in response['data']]
+
+
+class TestReduceDataRetryAtApiBoundary(unittest.TestCase):
+    """Uses the real facebook_business Cursor and mocks only the HTTP-level
+    FacebookAdsApi.call, to protect the retry of the same `after` cursor
+    with a smaller `limit`."""
+
+    def _run(self, failures):
+        calls = []
+        pages = {
+            None: {'data': [{'id': 1}, {'id': 2}],
+                   'paging': {'cursors': {'after': 'CUR1'}, 'next': 'n'}},
+            'CUR1': {'data': [{'id': 3}, {'id': 4}],
+                     'paging': {'cursors': {'after': 'CUR2'}, 'next': 'n'}},
+            'CUR2': {'data': [{'id': 5}], 'paging': {'cursors': {'after': 'CUR3'}}},
+        }
+        fail_left = {'n': failures}
+
+        def api_call(method, path, params=None, **_):
+            calls.append(copy.deepcopy(params))
+            if params.get('after') == 'CUR1' and fail_left['n'] > 0:
+                fail_left['n'] -= 1
+                raise _error()
+            return _Resp(pages[params.get('after')])
+
+        api = Mock()
+        api.call.side_effect = api_call
+        target = Mock()
+        target._assign_fields_to_params = Mock()
+        cursor = Cursor(target_objects_class=target, params={}, api=api,
+                        node_id='report_run', endpoint='insights',
+                        object_parser=_Parser(), include_summary=False)
+        job = Mock()
+        job.get_result.return_value = cursor
+        ids = [row['id'] for row in _stream().iter_job_results(job)]
+        return ids, calls
+
+    def test_same_cursor_retried_with_smaller_limit(self):
+        ids, calls = self._run(failures=1)
+        self.assertEqual(ids, [1, 2, 3, 4, 5])
+        self.assertEqual(calls, [
+            {},                                   # first page
+            {'after': 'CUR1'},                    # fails with 500 / code 1
+            {'after': 'CUR1', 'limit': 10},       # same cursor, smaller page
+            {'after': 'CUR2', 'limit': 10},       # reduced limit kept for later pages
+        ])
+
+    def test_limit_reduced_stepwise_until_page_succeeds(self):
+        ids, calls = self._run(failures=2)
+        self.assertEqual(ids, [1, 2, 3, 4, 5])
+        self.assertEqual([c.get('limit') for c in calls if c.get('after') == 'CUR1'],
+                         [None, 10, 5])
