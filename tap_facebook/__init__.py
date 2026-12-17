@@ -47,6 +47,9 @@ API = None
 INSIGHTS_MAX_WAIT_TO_START_SECONDS = 5 * 60
 INSIGHTS_MAX_WAIT_TO_FINISH_SECONDS = 30 * 60
 INSIGHTS_MAX_ASYNC_SLEEP_SECONDS = 5 * 60
+# Page sizes tried (in order) when Meta answers a result page request with
+# HTTP 500 / code 1 "Please reduce the amount of data you're asking for".
+REDUCE_DATA_PAGE_SIZES = [10, 5, 2, 1]
 
 RESULT_RETURN_LIMIT = 100
 
@@ -894,6 +897,39 @@ class AdsInsights(Stream):
                 sleep_time = 2 * sleep_time
         return job
 
+    @staticmethod
+    def is_reduce_data_error(exc):
+        """True for Meta's HTTP 500 / code 1 'reduce the amount of data' error."""
+        return (isinstance(exc, FacebookRequestError)
+                and exc.http_status() == 500
+                and exc.api_error_code() == 1
+                and 'reduce the amount of data' in (exc.api_error_message() or ''))
+
+    def iter_job_results(self, job):
+        """
+        Iterate over the finished report's pages. If a page fails with the
+        'reduce the amount of data' error, re-request the same cursor with a
+        progressively smaller page size (facebook_business keeps the failed
+        page's 'after' cursor in cursor.params, so a retry re-fetches that page).
+        """
+        cursor = iter(job.get_result())
+        reductions = list(REDUCE_DATA_PAGE_SIZES)
+        while True:
+            try:
+                obj = next(cursor)
+            except StopIteration:
+                return
+            except FacebookRequestError as exc:
+                if not (self.is_reduce_data_error(exc) and reductions):
+                    raise
+                new_limit = reductions.pop(0)
+                LOGGER.warning('%s: Facebook asked to reduce the amount of data; '
+                               'retrying results page with limit=%d (%d reductions left)',
+                               self.name, new_limit, len(reductions))
+                cursor.params['limit'] = new_limit
+                continue
+            yield obj
+
     def __iter__(self):
         for params in self.job_params():
             with metrics.job_timer('insights'):
@@ -901,7 +937,7 @@ class AdsInsights(Stream):
 
             min_date_start_for_job = None
             count = 0
-            for obj in job.get_result():
+            for obj in self.iter_job_results(job):
                 count += 1
                 rec = obj.export_all_data()
                 if not min_date_start_for_job or rec['date_stop'] < min_date_start_for_job:
